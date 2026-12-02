@@ -106,6 +106,8 @@ ASS 仍须每次授权读取；豆瓣用首页登录态与 CSRF 确认登录，�
 
 3.22.0新增`ass-browser-session` schema1完整/schema2 complete或mixed的Cookie-only消费；全包256KiB、严格校验页面时间/基线和作用域，但不恢复storage/env/headers。额外统计Cookie/其他路径不误当授权错误，仍只选已审查的豆瓣/网易云Cookie。新增精确名称+UUID引用（默认旧名称），不自动切新项/签Key/授grant；旧两项保留并迁移新两项时，需明确授权将Read Key授权数量上限从默认2设4。
 
+3.22.5 起，原插件的豆瓣和网易云 ASS 来源均支持严格的 `ass-cookie-session` schema 1。Cookie-only 包拒绝页面、存储、请求头和其他未知字段，不改变已配置的来源、调度或写入保护。
+
 配置、权限、兼容范围、验收步骤和离线验证见 [ASS 接入说明](plugins/traktratingssync/ASS.md)。
 本功能不接入 Trakt、微信读书或小宇宙凭据，不新增依赖、宿主配置或数据库迁移。
 

@@ -115,13 +115,9 @@ class _Page(BaseModel):
     headers_status: Literal["observed", "not_observed"]
 
 
-class _BrowserBundle(BaseModel):
+class _SessionBase(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, hide_input_in_errors=True)
-    format: Literal["ass-browser-session"]
     schema_version: int
-    capture_mode: Optional[Literal["complete", "mixed"]] = None
-    pages_observed_at: Optional[str] = None
-    page_baseline_id: Optional[str] = None
     site_id: str = Field(pattern=r"^[a-z][a-z0-9._-]{0,62}$")
     account_id: str = Field(pattern=r"^[a-z][a-z0-9._-]{0,62}$")
     producer_id: str
@@ -133,7 +129,18 @@ class _BrowserBundle(BaseModel):
     reason: Optional[Literal["manual_invalidation"]] = None
     source_origins: List[str] = Field(min_length=1, max_length=5)
     cookies: List[_BrowserCookie] = Field(max_length=500, repr=False)
+
+
+class _BrowserBundle(_SessionBase):
+    format: Literal["ass-browser-session"]
+    capture_mode: Optional[Literal["complete", "mixed"]] = None
+    pages_observed_at: Optional[str] = None
+    page_baseline_id: Optional[str] = None
     pages: List[_Page] = Field(max_length=5, repr=False)
+
+
+class _CookieOnlyBundle(_SessionBase):
+    format: Literal["ass-cookie-session"]
 
 
 def _bounded_environment(value, depth=0):
@@ -157,23 +164,8 @@ def _bounded_environment(value, depth=0):
         raise ValueError
 
 
-def _validate_browser(bundle):
-    """严格验证完整/混合包与原页面年龄；只将 Cookie 子集交给业务。"""
-    if bundle.schema_version == 1:
-        if any(v is not None for v in (bundle.capture_mode, bundle.pages_observed_at, bundle.page_baseline_id)):
-            raise ValueError
-    else:
-        if bundle.state != "captured" or bundle.capture_mode is None:
-            raise ValueError
-        page_time = _timestamp(bundle.pages_observed_at)
-        _uuid(bundle.page_baseline_id)
-        if page_time > _timestamp(bundle.observed_at):
-            raise ValueError
-        if bundle.capture_mode == "complete":
-            if page_time != _timestamp(bundle.observed_at) or bundle.page_baseline_id != bundle.snapshot_id:
-                raise ValueError
-        elif bundle.page_baseline_id == bundle.snapshot_id or page_time > _timestamp(bundle.snapshot_created_at):
-            raise ValueError
+def _validate_session_cookies(bundle):
+    """Validate every cookie in a session before allowing a site-specific projection."""
     if bundle.source_origins != sorted(set(bundle.source_origins)):
         raise ValueError
     hosts = [urlsplit(x).hostname for x in bundle.source_origins]
@@ -193,6 +185,26 @@ def _validate_browser(bundle):
         value = cookie.value.get_secret_value()
         if len(value.encode("utf-8")) > 16384 or any(ord(c) < 32 or ord(c) == 127 for c in value):
             raise ValueError
+
+
+def _validate_browser(bundle):
+    """严格验证完整/混合包与原页面年龄；只将 Cookie 子集交给业务。"""
+    if bundle.schema_version == 1:
+        if any(v is not None for v in (bundle.capture_mode, bundle.pages_observed_at, bundle.page_baseline_id)):
+            raise ValueError
+    else:
+        if bundle.state != "captured" or bundle.capture_mode is None:
+            raise ValueError
+        page_time = _timestamp(bundle.pages_observed_at)
+        _uuid(bundle.page_baseline_id)
+        if page_time > _timestamp(bundle.observed_at):
+            raise ValueError
+        if bundle.capture_mode == "complete":
+            if page_time != _timestamp(bundle.observed_at) or bundle.page_baseline_id != bundle.snapshot_id:
+                raise ValueError
+        elif bundle.page_baseline_id == bundle.snapshot_id or page_time > _timestamp(bundle.snapshot_created_at):
+            raise ValueError
+    _validate_session_cookies(bundle)
     if bundle.state == "invalid":
         if bundle.cookies or bundle.pages or bundle.reason != "manual_invalidation":
             raise ValueError
@@ -391,7 +403,7 @@ class AssCookieHelper:
             raise AssCookieError("ass_response_invalid") from None
 
     def _project(self, raw: str, now: float) -> Dict[str, str]:
-        """验证完整 v1/v2 快照后投影；网站仍需独立确认登录有效。"""
+        """验证受支持的 ASS 会话后仅投影 Cookie；仍须独立确认网站登录。"""
         self._observation_age_seconds = None
         try:
             if not isinstance(raw, str) or len(raw.encode("utf-8")) > MAX_SESSION_BYTES:
@@ -399,12 +411,20 @@ class AssCookieHelper:
             data = _decode(raw)
             if type(data.get("schema_version")) is not int or data["schema_version"] not in (1, 2):
                 raise ValueError
-            browser = data.get("format") == "ass-browser-session"
-            if not browser and len(raw.encode("utf-8")) > 16384:
+            capture_format = data.get("format")
+            browser = capture_format == "ass-browser-session"
+            cookie_only = capture_format == "ass-cookie-session"
+            scoped = browser or cookie_only
+            if cookie_only and data["schema_version"] != 1:
                 raise ValueError
-            bundle = (_BrowserBundle if browser else _Bundle).model_validate(data)
+            if not scoped and len(raw.encode("utf-8")) > 16384:
+                raise ValueError
+            model = _BrowserBundle if browser else _CookieOnlyBundle if cookie_only else _Bundle
+            bundle = model.model_validate(data)
             if browser:
                 _validate_browser(bundle)
+            elif cookie_only:
+                _validate_session_cookies(bundle)
             _uuid(bundle.producer_id)
             _uuid(bundle.snapshot_id)
             created, observed = _timestamp(bundle.snapshot_created_at), _timestamp(bundle.observed_at)
@@ -414,7 +434,7 @@ class AssCookieHelper:
                     or set(bundle.source_origins) != {self._SOURCES[self._site]}):
                 raise AssCookieError("ass_cookie_binding_mismatch")
             if bundle.state == "invalid":
-                if bundle.cookies or bundle.reason != ("manual_invalidation" if browser else "required_cookie_missing"):
+                if bundle.cookies or bundle.reason != ("manual_invalidation" if scoped else "required_cookie_missing"):
                     raise ValueError
                 raise AssCookieError("ass_cookie_invalidated")
             if (not browser and not bundle.cookies) or bundle.reason is not None:
@@ -429,14 +449,14 @@ class AssCookieHelper:
             selected = {}
             for cookie in bundle.cookies:
                 domain = cookie.domain.removeprefix(".")
-                if browser and (cookie.name not in allowed or domain != allowed[cookie.name] or cookie.path != "/"):
+                if scoped and (cookie.name not in allowed or domain != allowed[cookie.name] or cookie.path != "/"):
                     continue
                 if (cookie.name not in allowed or domain != allowed[cookie.name] or cookie.path != "/"
                         or (cookie.hostOnly and cookie.domain.startswith("."))
                         or cookie.session != (cookie.expirationDate is None)):
                     raise ValueError
                 identity = (cookie.name, domain, cookie.path)
-                if browser or bundle.schema_version == 2:
+                if scoped or bundle.schema_version == 2:
                     identity += (cookie.hostOnly,)
                 if identity in identities:
                     raise ValueError
